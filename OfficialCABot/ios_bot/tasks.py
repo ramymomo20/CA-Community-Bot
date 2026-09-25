@@ -933,6 +933,14 @@ async def sync_hub_incremental():
     if skip_reason:
         return
 
+    # IOSCA_HUB_SYNC_ENABLED=0 is meant to stop every Supabase read this
+    # function makes, not just the core->hub_production mirror at the
+    # bottom -- the public->core catch-up/backfill/repair calls below used
+    # to run unconditionally even with the flag off, which defeated the
+    # point of turning it off to save egress.
+    if not hub_sync_enabled:
+        return
+
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(hub_sync_timezone)
     active_window = _is_within_hub_sync_active_window(now_local)
