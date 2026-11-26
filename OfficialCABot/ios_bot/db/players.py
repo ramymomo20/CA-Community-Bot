@@ -2,15 +2,12 @@
 Player operations for PostgreSQL database
 """
 
-import hashlib
 import json
 import logging
-import secrets
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional, Dict, Any
 from .connection import DatabasePool
 from .cache import QueryCache
-from ..hub_sync_signal import request_hub_sync_soon
 
 logger = logging.getLogger(__name__)
 ID64_BASE = 76561197960265728
@@ -58,9 +55,6 @@ def _normalize_legacy_steam_id(value: str | None) -> str | None:
     return None
 
 
-def _registration_token_hash(token: str) -> str:
-    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
-
 
 def _normalize_discord_id_value(value) -> Optional[int]:
     if value is None:
@@ -93,14 +87,12 @@ class PlayerOperations:
         self._discord_id_is_text = None
         self._name_column = None
         self._has_linked_steam_ids = None
-        self._account_linking_schema_ready = False
         self._cache = QueryCache(safety_ttl_seconds=_PLAYERS_CACHE_TTL_SECONDS)
 
     def invalidate_ratings_cache(self) -> None:
         """Called after any ratings write, including bulk recalculation
         jobs that write via their own SQL outside this class."""
         self._cache.invalidate_prefix("players:")
-        request_hub_sync_soon("player changed")
 
     async def _discord_id_expects_text(self) -> bool:
         """Detect whether IOSCA_PLAYERS.discord_id is stored as text."""
@@ -187,162 +179,6 @@ class PlayerOperations:
 
         return self._has_linked_steam_ids
 
-    async def _ensure_account_linking_schema(self) -> None:
-        if self._account_linking_schema_ready:
-            return
-
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS public.player_accounts (
-                        account_id BIGSERIAL PRIMARY KEY,
-                        hub_user_id BIGINT NULL UNIQUE,
-                        display_name VARCHAR(255) NULL,
-                        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-                    )
-                    """
-                )
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS public.player_account_discord_ids (
-                        account_discord_id BIGSERIAL PRIMARY KEY,
-                        account_id BIGINT NOT NULL REFERENCES public.player_accounts(account_id) ON DELETE CASCADE,
-                        discord_id VARCHAR(64) NOT NULL UNIQUE,
-                        is_primary BOOLEAN NOT NULL DEFAULT FALSE,
-                        verified_at TIMESTAMP NULL,
-                        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-                    )
-                    """
-                )
-                await conn.execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS idx_player_account_discord_ids_account
-                    ON public.player_account_discord_ids(account_id, is_primary DESC)
-                    """
-                )
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS public.player_account_steam_ids (
-                        account_steam_id BIGSERIAL PRIMARY KEY,
-                        account_id BIGINT NOT NULL REFERENCES public.player_accounts(account_id) ON DELETE CASCADE,
-                        steam_id VARCHAR(255) NOT NULL UNIQUE,
-                        steam_id_64 VARCHAR(32) NULL,
-                        is_primary BOOLEAN NOT NULL DEFAULT FALSE,
-                        verified_at TIMESTAMP NULL,
-                        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-                    )
-                    """
-                )
-                await conn.execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS idx_player_account_steam_ids_account
-                    ON public.player_account_steam_ids(account_id, is_primary DESC)
-                    """
-                )
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS public.player_registration_intents (
-                        intent_id BIGSERIAL PRIMARY KEY,
-                        discord_id VARCHAR(64) NOT NULL,
-                        discord_name VARCHAR(255) NULL,
-                        guild_id VARCHAR(64) NULL,
-                        token_hash CHAR(64) NOT NULL UNIQUE,
-                        expires_at TIMESTAMP NOT NULL,
-                        used_at TIMESTAMP NULL,
-                        consumed_by_hub_user_id BIGINT NULL,
-                        created_at TIMESTAMP NOT NULL DEFAULT NOW()
-                    )
-                    """
-                )
-                await conn.execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS idx_player_registration_intents_lookup
-                    ON public.player_registration_intents(discord_id, expires_at DESC)
-                    """
-                )
-                await conn.execute(
-                    """
-                    ALTER TABLE public.iosca_players
-                    ADD COLUMN IF NOT EXISTS linked_steam_ids JSONB NOT NULL DEFAULT '[]'::jsonb
-                    """
-                )
-
-        self._account_linking_schema_ready = True
-        self._has_linked_steam_ids = True
-
-    async def create_registration_intent(
-        self,
-        *,
-        discord_id: int | str,
-        discord_name: str | None = None,
-        guild_id: int | str | None = None,
-        ttl_seconds: int = 3600,
-    ) -> str:
-        await self._ensure_account_linking_schema()
-
-        token = secrets.token_urlsafe(32)
-        token_hash = _registration_token_hash(token)
-        expires_at = datetime.utcnow() + timedelta(seconds=max(300, int(ttl_seconds)))
-        await self.pool.execute(
-            """
-            INSERT INTO public.player_registration_intents (
-                discord_id,
-                discord_name,
-                guild_id,
-                token_hash,
-                expires_at
-            )
-            VALUES ($1, $2, $3, $4, $5)
-            """,
-            str(discord_id).strip(),
-            str(discord_name or "").strip() or None,
-            str(guild_id).strip() if guild_id is not None else None,
-            token_hash,
-            expires_at,
-        )
-        return token
-
-    async def get_registration_link_status(self, discord_id: int | str) -> Dict[str, Any]:
-        await self._ensure_account_linking_schema()
-
-        discord_key = str(discord_id).strip()
-        player = await self.get_player_by_discord_id(discord_id)
-        account_row = await self.pool.fetchrow(
-            """
-            SELECT
-                account.account_id,
-                EXISTS(
-                    SELECT 1
-                    FROM public.player_account_steam_ids steam
-                    WHERE steam.account_id = account.account_id
-                ) AS has_steam_identity
-            FROM public.player_account_discord_ids identity
-            JOIN public.player_accounts account ON account.account_id = identity.account_id
-            WHERE identity.discord_id = $1
-            LIMIT 1
-            """,
-            discord_key,
-        )
-
-        player_steam_id = str((player or {}).get("steam_id") or "").strip()
-        linked_steam_ids = []
-        if player and isinstance(player.get("linked_steam_ids"), list):
-            linked_steam_ids = [str(value).strip() for value in player.get("linked_steam_ids") if str(value or "").strip()]
-
-        return {
-            "discord_id": discord_key,
-            "linked": bool(player_steam_id or linked_steam_ids or (account_row and account_row.get("has_steam_identity"))),
-            "has_player_row": bool(player),
-            "player_steam_id": player_steam_id or None,
-            "linked_steam_ids": linked_steam_ids,
-            "has_account_identity": bool(account_row),
-            "has_account_steam_identity": bool(account_row and account_row.get("has_steam_identity")),
-        }
-    
     async def register_player(self, discord_id: int, username: str, steam_id: str) -> bool:
         """Insert or update a player's registration.
 
@@ -588,25 +424,6 @@ class PlayerOperations:
         except Exception as e:
             logger.error(f"Failed to update player rating: {e}")
             return False
-    
-    async def get_player_stats(self, discord_id: int) -> Optional[Dict[str, Any]]:
-        """Get player statistics including rating"""
-        name_column = await self._get_name_column()
-        if name_column:
-            query = f"""
-            SELECT discord_id, {name_column} AS username, steam_id, COALESCE(display_main_role_rating, rating) AS rating, created_at, updated_at
-            FROM IOSCA_PLAYERS
-            WHERE discord_id = $1
-            """
-        else:
-            query = """
-            SELECT discord_id, NULL::text AS username, steam_id, COALESCE(display_main_role_rating, rating) AS rating, created_at, updated_at
-            FROM IOSCA_PLAYERS
-            WHERE discord_id = $1
-            """
-        discord_id_value = await self._coerce_discord_id(discord_id)
-        row = await self.pool.fetchrow(query, discord_id_value)
-        return dict(row) if row else None
     
     async def get_top_players_by_rating(self, limit: int = 10) -> list:
         """Get top players by rating (cached until ratings change)."""

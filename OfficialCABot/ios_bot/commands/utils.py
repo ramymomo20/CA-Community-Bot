@@ -18,49 +18,6 @@ from ios_bot.utils.name_utils import get_display_name, truncate_name
 from datetime import datetime, timezone
 
 
-def build_hub_frontend_url(path: str = "/") -> str:
-    base = (
-        os.getenv("IOSCA_HUB_FRONTEND_URL")
-        or os.getenv("HUB_FRONTEND_URL")
-        or "https://ramymomo20.github.io/ioscahub.github.io/#"
-    ).strip().rstrip("/")
-    normalized_path = "/" + str(path or "/").lstrip("/")
-    if "#" in base:
-        prefix, fragment = base.split("#", 1)
-        fragment = fragment.rstrip("/")
-        return f"{prefix}#{fragment}{normalized_path}"
-    return f"{base}{normalized_path}"
-
-
-def build_player_registration_url(token: str) -> str:
-    return f"{build_hub_frontend_url('/login')}?{urlencode({'register_token': str(token)})}"
-
-
-async def maybe_prompt_player_hub_link(member: discord.Member, guild_id: int | None = None) -> str | None:
-    if not member or getattr(member, "bot", False):
-        return None
-
-    status = await bot.db.players.get_registration_link_status(member.id)
-    if status.get("linked"):
-        return None
-
-    token = await bot.db.players.create_registration_intent(
-        discord_id=member.id,
-        discord_name=member.display_name,
-        guild_id=guild_id,
-    )
-    registration_url = build_player_registration_url(token)
-
-    try:
-        await member.send(
-            "Your lineup signup was recorded, but your player account is not linked yet.\n"
-            f"Use this hub login link to connect your Discord and Steam accounts:\n{registration_url}"
-        )
-    except Exception:
-        return registration_url
-
-    return registration_url
-
 async def fetch_member_live(guild: discord.Guild, user_id: int):
     """Fetch a member directly from Discord to avoid cached role data."""
     if not guild:

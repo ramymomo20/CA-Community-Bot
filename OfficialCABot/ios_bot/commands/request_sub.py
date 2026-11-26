@@ -48,7 +48,7 @@ def get_server_status_sync(addr: str, passwd: str) -> dict:
             max_players = int(max_players_match.group(1)) if max_players_match else 16
 
             return {"name": hostname, "players": players, "max_players": max_players, "offline": False}
-    except (RconError, ConnectionRefusedError, TimeoutError):
+    except Exception:
         return {"name": addr, "players": 0, "max_players": 0, "offline": True}
 
 
@@ -118,11 +118,23 @@ class PositionSelectView(discord.ui.View):
         embed.set_footer(text=f"Requested by {interaction.user.display_name}")
         embed.timestamp = datetime.now(timezone.utc)
 
-        await interaction.channel.send(
-            content="@here",
-            embed=embed,
-            allowed_mentions=discord.AllowedMentions(everyone=True),
-        )
+        try:
+            await interaction.channel.send(
+                content="@here",
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(everyone=True),
+            )
+        except discord.Forbidden:
+            # The cooldown was already set above -- this only covers posting the
+            # request itself, so tell the requester it didn't go out instead of
+            # leaving them thinking a sub was requested when nothing was posted.
+            await interaction.edit_original_response(
+                content="⚠️ I don't have permission to post in this channel, so your sub request "
+                "wasn't sent. Ask a server admin to check my View Channel / Send Messages permissions here.",
+                view=None,
+            )
+            self.stop()
+            return
         await interaction.edit_original_response(content="Your sub request has been posted.", view=None)
         self.stop()
 

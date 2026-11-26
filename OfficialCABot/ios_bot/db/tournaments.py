@@ -10,7 +10,6 @@ from typing import Optional, List, Dict, Any, Tuple
 from datetime import datetime, timedelta, timezone
 from .connection import DatabasePool
 from .utils import find_best_match, normalize_team_name
-from ..hub_sync_signal import request_hub_sync_soon
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +183,6 @@ class TournamentOperations:
         self.pool = pool
         self._player_match_id_is_text = None
         self._iosca_players_name_column = None
-        self._has_tournament_player_stats_table = None
         self._tournament_league_schema_ready = None
 
     async def _ensure_tournament_league_schema(self) -> None:
@@ -376,26 +374,6 @@ class TournamentOperations:
 
         return self._iosca_players_name_column or None
 
-    async def _has_tournament_player_stats(self) -> bool:
-        if self._has_tournament_player_stats_table is not None:
-            return self._has_tournament_player_stats_table
-
-        try:
-            row = await self.pool.fetchrow(
-                """
-                SELECT 1
-                FROM information_schema.tables
-                WHERE table_schema = 'public'
-                  AND table_name = 'tournament_player_stats'
-                """
-            )
-            self._has_tournament_player_stats_table = bool(row)
-        except Exception as e:
-            logger.error(f"Failed to detect TOURNAMENT_PLAYER_STATS table: {e}")
-            self._has_tournament_player_stats_table = False
-
-        return self._has_tournament_player_stats_table
-
     async def create_tournament(
         self,
         name: str,
@@ -427,7 +405,6 @@ class TournamentOperations:
                 points_loss,
                 league_count,
             )
-            request_hub_sync_soon("tournament created")
             return tournament_id
         except Exception as e:
             logger.error(f"Failed to create tournament: {e}")
@@ -454,7 +431,6 @@ class TournamentOperations:
                 "UPDATE TOURNAMENTS SET status = 'ended' WHERE id = $1",
                 tournament_id
             )
-            request_hub_sync_soon("tournament ended")
             return True
         except Exception as e:
             logger.error(f"Failed to end tournament {tournament_id}: {e}")
@@ -514,7 +490,6 @@ class TournamentOperations:
                     after = await conn.fetchval(
                         "SELECT count(*) FROM TOURNAMENT_TEAMS WHERE tournament_id = $1", tournament_id
                     )
-            request_hub_sync_soon("tournament teams changed")
             return max(0, after - before)
         except Exception as e:
             logger.error(f"Failed to batch-add teams to tournament {tournament_id}: {e}")
@@ -859,8 +834,6 @@ class TournamentOperations:
                         )
                 added = max(0, after - before)
                 skipped = len(fixture_params) - added
-                if added:
-                    request_hub_sync_soon("tournament fixtures changed")
             except Exception as e:
                 logger.error(f"Failed to batch-insert fixtures for tournament {tournament_id}: {e}")
                 skipped = len(fixture_params)
@@ -897,7 +870,7 @@ class TournamentOperations:
         await self._ensure_tournament_league_schema()
         rows = await self.pool.fetch(
             """
-            SELECT DISTINCT
+            SELECT * FROM (SELECT DISTINCT
                 COALESCE(stage_type, 'league') AS stage_type,
                 week_number,
                 round_number,
@@ -912,7 +885,7 @@ class TournamentOperations:
                     END
                 ) AS week_label
             FROM TOURNAMENT_FIXTURES
-            WHERE tournament_id = $1
+            WHERE tournament_id = $1) AS sections
             ORDER BY
                 CASE COALESCE(NULLIF(lower(trim(stage_type)), ''), 'league')
                     WHEN 'league' THEN 0
@@ -1266,54 +1239,6 @@ class TournamentOperations:
             logger.error(f"Failed to update schedule metadata {schedule_id}: {e}")
             return False
 
-    async def clear_schedule_votes(self, schedule_id: int) -> None:
-        try:
-            await self.pool.execute(
-                "DELETE FROM TOURNAMENT_SCHEDULE_VOTES WHERE schedule_id = $1",
-                schedule_id
-            )
-        except Exception as e:
-            logger.error(f"Failed to clear schedule votes {schedule_id}: {e}")
-
-    async def record_schedule_vote(self, schedule_id: int, guild_id: int, user_id: int, vote: bool) -> bool:
-        try:
-            await self.pool.execute(
-                """
-                INSERT INTO TOURNAMENT_SCHEDULE_VOTES (schedule_id, guild_id, user_id, vote)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (schedule_id, guild_id, user_id)
-                DO UPDATE SET vote = EXCLUDED.vote, updated_at = NOW()
-                """,
-                schedule_id,
-                guild_id,
-                user_id,
-                vote
-            )
-            return True
-        except Exception as e:
-            logger.error(f"Failed to record schedule vote: {e}")
-            return False
-
-    async def get_schedule_vote_counts(self, schedule_id: int) -> Dict[int, Dict[str, int]]:
-        rows = await self.pool.fetch(
-            """
-            SELECT guild_id,
-                   SUM(CASE WHEN vote THEN 1 ELSE 0 END) AS yes_count,
-                   SUM(CASE WHEN NOT vote THEN 1 ELSE 0 END) AS no_count
-            FROM TOURNAMENT_SCHEDULE_VOTES
-            WHERE schedule_id = $1
-            GROUP BY guild_id
-            """,
-            schedule_id
-        )
-        counts: Dict[int, Dict[str, int]] = {}
-        for row in rows:
-            counts[int(row["guild_id"])] = {
-                "yes": int(row.get("yes_count") or 0),
-                "no": int(row.get("no_count") or 0),
-            }
-        return counts
-
     async def get_expired_pending_schedules(self) -> List[Dict[str, Any]]:
         await self._ensure_tournament_league_schema()
         rows = await self.pool.fetch(
@@ -1521,7 +1446,6 @@ class TournamentOperations:
         except Exception as e:
             logger.error(f"Failed to mark forfeited fixture as played ({fixture_id}): {e}")
             return False
-        request_hub_sync_soon("tournament forfeit recorded")
         return True
 
     async def add_draw(
@@ -1565,7 +1489,6 @@ class TournamentOperations:
         except Exception as e:
             logger.error(f"Failed to mark drawn fixture as played ({fixture_id}): {e}")
             return False
-        request_hub_sync_soon("tournament draw recorded")
         return True
 
     async def _mark_fixture_played_for_match(
@@ -2005,131 +1928,7 @@ class TournamentOperations:
             winner_guild_id,
         )
 
-        await self._apply_match_to_player_stats(tournament_id, match, home_id, away_id)
-        request_hub_sync_soon("tournament match result recorded")
         return True
-
-    async def _apply_match_to_player_stats(self, tournament_id: int, match: Dict[str, Any], home_id: int, away_id: int):
-        if not await self._has_tournament_player_stats():
-            return
-
-        match_id = match.get("match_id")
-        if match_id is None:
-            logger.error("Failed to aggregate player stats: match_id is missing.")
-            return
-        home_lineup = match.get("home_lineup") or []
-        away_lineup = match.get("away_lineup") or []
-
-        try:
-            if isinstance(home_lineup, str):
-                home_lineup = json.loads(home_lineup)
-            if isinstance(away_lineup, str):
-                away_lineup = json.loads(away_lineup)
-        except Exception:
-            home_lineup = []
-            away_lineup = []
-
-        home_ids = {p.get("steam_id") for p in home_lineup if isinstance(p, dict) and p.get("steam_id")}
-        away_ids = {p.get("steam_id") for p in away_lineup if isinstance(p, dict) and p.get("steam_id")}
-
-        expects_text = await self._player_match_id_expects_text()
-        match_id_param = str(match_id) if expects_text else match.get("id")
-
-        try:
-            rows = await self.pool.fetch(
-                """
-                SELECT
-                    pmd.steam_id,
-                    pmd.guild_id,
-                    pmd.goals,
-                    pmd.assists,
-                    pmd.second_assists,
-                    pmd.keeper_saves,
-                    pmd.tackles,
-                    pmd.interceptions,
-                    p.discord_id,
-                    p.discord_name
-                FROM PLAYER_MATCH_DATA pmd
-                LEFT JOIN IOSCA_PLAYERS p ON p.steam_id = pmd.steam_id
-                WHERE pmd.match_id = $1
-                """,
-                match_id_param
-            )
-        except Exception as e:
-            logger.error(f"Failed to aggregate player stats for match {match_id}: {e}")
-            return
-
-        aggregates: Dict[tuple, Dict[str, Any]] = {}
-        for row in rows:
-            steam_id = row.get("steam_id")
-            if not steam_id:
-                continue
-
-            team_guild_id = row.get("guild_id")
-            if team_guild_id not in (home_id, away_id):
-                if steam_id in home_ids:
-                    team_guild_id = home_id
-                elif steam_id in away_ids:
-                    team_guild_id = away_id
-                else:
-                    continue
-
-            key = (steam_id, team_guild_id)
-            if key not in aggregates:
-                aggregates[key] = {
-                    "steam_id": steam_id,
-                    "team_guild_id": team_guild_id,
-                    "discord_id": row.get("discord_id"),
-                    "discord_name": row.get("discord_name"),
-                    "goals": 0,
-                    "assists": 0,
-                    "second_assists": 0,
-                    "keeper_saves": 0,
-                    "tackles": 0,
-                    "interceptions": 0,
-                    "matches_played": 0,
-                }
-
-            agg = aggregates[key]
-            agg["goals"] += row.get("goals") or 0
-            agg["assists"] += row.get("assists") or 0
-            agg["second_assists"] += row.get("second_assists") or 0
-            agg["keeper_saves"] += row.get("keeper_saves") or 0
-            agg["tackles"] += row.get("tackles") or 0
-            agg["interceptions"] += row.get("interceptions") or 0
-            agg["matches_played"] += 1
-
-        if aggregates:
-            params = [
-                (
-                    tournament_id, agg["steam_id"], agg.get("discord_id"), agg.get("discord_name"),
-                    agg["team_guild_id"], agg["goals"], agg["assists"], agg["second_assists"],
-                    agg["keeper_saves"], agg["tackles"], agg["interceptions"], agg["matches_played"],
-                )
-                for agg in aggregates.values()
-            ]
-            try:
-                async with self.pool.acquire() as conn:
-                    async with conn.transaction():
-                        await conn.executemany(
-                            """
-                            INSERT INTO TOURNAMENT_PLAYER_STATS
-                                (tournament_id, steam_id, discord_id, player_name, team_guild_id,
-                                 goals, assists, second_assists, keeper_saves, tackles, interceptions, matches_played)
-                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                            ON CONFLICT (tournament_id, steam_id, team_guild_id) DO UPDATE SET
-                                goals = TOURNAMENT_PLAYER_STATS.goals + EXCLUDED.goals,
-                                assists = TOURNAMENT_PLAYER_STATS.assists + EXCLUDED.assists,
-                                second_assists = TOURNAMENT_PLAYER_STATS.second_assists + EXCLUDED.second_assists,
-                                keeper_saves = TOURNAMENT_PLAYER_STATS.keeper_saves + EXCLUDED.keeper_saves,
-                                tackles = TOURNAMENT_PLAYER_STATS.tackles + EXCLUDED.tackles,
-                                interceptions = TOURNAMENT_PLAYER_STATS.interceptions + EXCLUDED.interceptions,
-                                matches_played = TOURNAMENT_PLAYER_STATS.matches_played + EXCLUDED.matches_played
-                            """,
-                            params,
-                        )
-            except Exception as e:
-                logger.error(f"Failed to batch-upsert tournament player stats: {e}")
 
     async def sync_matches_for_tournament(self, tournament_id: int) -> int:
         """Auto-add any qualifying matches to the tournament."""
@@ -2465,8 +2264,7 @@ class TournamentOperations:
     async def get_player_leaders(self, tournament_id: int) -> Dict[str, List[Dict[str, Any]]]:
         """Return top leaders with Discord identity resolved from IOSCA_PLAYERS.
 
-        Prefer aggregating from source match rows linked through fixture results.
-        This avoids stale values when TOURNAMENT_PLAYER_STATS is out of sync.
+        Aggregates from the match rows linked through fixture results.
 
         All four metrics (goals/assists/keeper_saves/defenders) come from the
         same per-player aggregation pass and the same name-resolution lookup,
@@ -2508,26 +2306,6 @@ class TournamentOperations:
         for row in all_rows:
             row["player_name"] = None
             row["discord_id"] = None
-
-        # Fallback to cached aggregation table when source fixture-linked rows are missing.
-        if not all_rows and await self._has_tournament_player_stats():
-            fallback_rows = await self.pool.fetch(
-                """
-                SELECT
-                    steam_id,
-                    MAX(player_name) AS player_name,
-                    MAX(discord_id) AS discord_id,
-                    SUM(goals) AS goals_total,
-                    SUM(assists + second_assists) AS assists_total,
-                    SUM(keeper_saves) AS keeper_saves_total,
-                    SUM(tackles + interceptions) AS defenders_total
-                FROM TOURNAMENT_PLAYER_STATS
-                WHERE tournament_id = $1
-                GROUP BY steam_id
-                """,
-                tournament_id
-            )
-            all_rows = [dict(r) for r in fallback_rows]
 
         if not all_rows:
             return {metric: [] for metric in metric_exprs}

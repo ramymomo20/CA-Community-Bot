@@ -7,8 +7,6 @@ from ios_bot.signup_manager import (
     refresh_lineup as sm_refresh_lineup,
 )
 from ios_bot.challenge_manager import active_challenges
-from ios_bot.hub_sync_signal import has_pending_request, pending_reason, clear_pending_request
-from ios_bot.db.core_catchup import sync_public_matches_to_core, repair_core_match_player_team_links
 from pathlib import Path
 import subprocess
 import sys
@@ -41,62 +39,7 @@ ratings_refresh_running = False
 heavy_task_timezone = pytz.timezone(os.getenv("HEAVY_TASK_TIMEZONE", "America/New_York"))
 heavy_task_quiet_start_hour = int(os.getenv("HEAVY_TASK_QUIET_START_HOUR", "3"))
 heavy_task_quiet_end_hour = int(os.getenv("HEAVY_TASK_QUIET_END_HOUR", "11"))
-hub_incremental_sync_seconds = max(
-    60,
-    int(os.getenv("HUB_INCREMENTAL_SYNC_SECONDS", os.getenv("HUB_MYSQL_INCREMENTAL_SYNC_SECONDS", "900"))),
-)
-hub_sync_enabled = os.getenv("IOSCA_HUB_SYNC_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
-hub_sync_running = False
-# Forced full resync is a safety net to reconcile rows the incremental
-# (updated_at-driven) sync can miss -- most notably deletions. Bumped
-# 24h -> 7d: additions/edits no longer depend on this at all now that
-# hub_sync_signal.request_hub_sync_soon() triggers an (incremental) sync
-# within one scheduler tick of any team/match/tournament/player write, so
-# stretching this only affects how long a *deletion* takes to disappear
-# from the Hub -- accepted tradeoff for a ~100-player community's egress
-# budget. Override via env if that tradeoff isn't right for you.
-hub_force_full_sync_seconds = max(900, int(os.getenv("HUB_FORCE_FULL_SYNC_SECONDS", "604800")))
-hub_force_full_sync_last_completed_at = None
-hub_sync_last_completed_at = None
-hub_sync_timezone = pytz.timezone(os.getenv("HUB_SYNC_TIMEZONE", "America/New_York"))
-hub_sync_active_start_hour = int(os.getenv("HUB_SYNC_ACTIVE_START_HOUR", "13"))
-hub_sync_active_end_hour = int(os.getenv("HUB_SYNC_ACTIVE_END_HOUR", "3"))
-hub_sync_outside_active_window = os.getenv("HUB_SYNC_OUTSIDE_ACTIVE_WINDOW", "0").strip().lower() in {"1", "true", "yes", "on"}
-hub_inactive_sync_seconds = max(
-    900,
-    int(os.getenv("HUB_INACTIVE_SYNC_SECONDS", "3600")),
-)
-hub_sync_scheduler_poll_seconds = max(
-    60,
-    int(os.getenv("HUB_SYNC_SCHEDULER_POLL_SECONDS", "60")),
-)
-hub_avatar_sync_seconds = max(3600, int(os.getenv("HUB_AVATAR_SYNC_SECONDS", "21600")))
-hub_avatar_refresh_after_seconds = max(3600, int(os.getenv("HUB_AVATAR_REFRESH_AFTER_SECONDS", "604800")))
-hub_avatar_sync_max_remote_fetches = max(0, int(os.getenv("HUB_AVATAR_SYNC_MAX_REMOTE_FETCHES", "8")))
-hub_avatar_sync_remote_fetch_delay_seconds = max(
-    0.0,
-    float(os.getenv("HUB_AVATAR_SYNC_REMOTE_FETCH_DELAY_SECONDS", "0.35")),
-)
-hub_avatar_sync_running = False
-hub_avatar_sync_last_completed_at = None
-hub_link_backfill_interval_seconds = max(900, int(os.getenv("HUB_LINK_BACKFILL_INTERVAL_SECONDS", "21600")))
-hub_link_backfill_last_completed_at = None
-hub_immediate_refresh_requires_active_window = os.getenv("HUB_IMMEDIATE_REFRESH_REQUIRES_ACTIVE_WINDOW", "1").strip().lower() in {"1", "true", "yes", "on"}
-hub_story_refresh_requires_active_window = os.getenv("HUB_STORY_REFRESH_REQUIRES_ACTIVE_WINDOW", "1").strip().lower() in {"1", "true", "yes", "on"}
-hub_auth_dm_poll_seconds = max(30, int(os.getenv("HUB_AUTH_DM_POLL_SECONDS", "60")))
-_hub_sync_import_error = None
-_hub_sync_create_hub_pool = None
-_hub_sync_sync_all = None
-_hub_sync_schema = None
 
-
-# Nothing previously watched whether a scheduled background task kept
-# failing -- everything just print()s to a log nobody's actively watching.
-# That's exactly how the Hub sync's force_full pass stayed silently broken
-# for an unknown stretch this session, discovered by accident during
-# unrelated work. This tracks consecutive failures per task name and posts
-# to the admin/confirmed-schedule channel once a task crosses a threshold,
-# then periodically (not every cycle) while it stays broken.
 _consecutive_task_failures: dict[str, int] = {}
 _ALERT_AFTER_CONSECUTIVE_FAILURES = 3
 _ALERT_REPEAT_EVERY_N_FAILURES = 10
@@ -134,354 +77,6 @@ async def _record_task_outcome(task_name: str, *, success: bool, error: str | No
             task_name,
             f"has failed {count} times in a row. Latest error: {error or 'unknown'}",
         )
-
-
-def _resolve_hub_backend_dir() -> Path | None:
-    root = Path(__file__).resolve().parents[1]
-    configured = os.getenv("IOSCA_HUB_BACKEND_DIR")
-    if configured:
-        candidate = Path(configured).expanduser()
-        if not candidate.is_absolute():
-            candidate = (root / candidate).resolve()
-        if (candidate / "app" / "sync.py").exists():
-            return candidate
-    candidate = root / "ioscahub.github.io" / "backend"
-    if (candidate / "app" / "sync.py").exists():
-        return candidate
-    return None
-
-
-def _load_hub_sync_components():
-    global _hub_sync_import_error, _hub_sync_create_hub_pool, _hub_sync_sync_all, _hub_sync_schema
-
-    if _hub_sync_create_hub_pool and _hub_sync_sync_all and _hub_sync_schema:
-        return _hub_sync_create_hub_pool, _hub_sync_sync_all, _hub_sync_schema
-    if _hub_sync_import_error is not None:
-        raise _hub_sync_import_error
-
-    backend_dir = _resolve_hub_backend_dir()
-    if backend_dir is None:
-        _hub_sync_import_error = RuntimeError("Hub backend directory not found for Hub sync task.")
-        raise _hub_sync_import_error
-
-    backend_path = str(backend_dir)
-    if backend_path not in sys.path:
-        sys.path.insert(0, backend_path)
-
-    try:
-        hub_db = importlib.import_module("app.db")
-        hub_config = importlib.import_module("app.config")
-        hub_sync = importlib.import_module("app.sync")
-        _hub_sync_create_hub_pool = hub_db.create_hub_postgres_pool
-        _hub_sync_sync_all = hub_sync.sync_all
-        _hub_sync_schema = str(hub_config.HUB_POSTGRES_SCHEMA)
-    except Exception as exc:
-        _hub_sync_import_error = exc
-        raise
-
-    return _hub_sync_create_hub_pool, _hub_sync_sync_all, _hub_sync_schema
-
-
-def _should_refresh_hub_avatars(now_utc: datetime | None = None) -> bool:
-    if now_utc is None:
-        now_utc = datetime.now(timezone.utc)
-    if hub_avatar_sync_last_completed_at is None:
-        return True
-    return (now_utc - hub_avatar_sync_last_completed_at).total_seconds() >= hub_avatar_sync_seconds
-
-
-def _should_force_full_hub_sync(now_utc: datetime | None = None) -> bool:
-    if now_utc is None:
-        now_utc = datetime.now(timezone.utc)
-    if hub_force_full_sync_last_completed_at is None:
-        return True
-    return (now_utc - hub_force_full_sync_last_completed_at).total_seconds() >= hub_force_full_sync_seconds
-
-
-def _is_within_hub_sync_active_window(now_local: datetime | None = None) -> bool:
-    if now_local is None:
-        now_local = datetime.now(hub_sync_timezone)
-
-    start = hub_sync_active_start_hour % 24
-    end = hub_sync_active_end_hour % 24
-    hour = now_local.hour
-
-    if start == end:
-        return True
-    if start < end:
-        return start <= hour < end
-    return hour >= start or hour < end
-
-
-def _get_hub_sync_interval_seconds(now_local: datetime | None = None) -> int:
-    if _is_within_hub_sync_active_window(now_local):
-        return hub_incremental_sync_seconds
-    return hub_inactive_sync_seconds
-
-
-def _should_run_hub_link_backfill(now_utc: datetime | None = None) -> bool:
-    if now_utc is None:
-        now_utc = datetime.now(timezone.utc)
-    if hub_link_backfill_last_completed_at is None:
-        return True
-    return (now_utc - hub_link_backfill_last_completed_at).total_seconds() >= hub_link_backfill_interval_seconds
-
-
-def _get_cached_avatar_user(discord_id: int):
-    user = bot.get_user(discord_id)
-    if user is not None:
-        return user
-
-    for guild in bot.guilds:
-        member = guild.get_member(discord_id)
-        if member is not None:
-            return member
-
-    return None
-
-
-async def _resolve_avatar_user(discord_id: int, *, allow_remote_fetch: bool = True):
-    user = _get_cached_avatar_user(discord_id)
-    if user is not None:
-        return user
-
-    if not allow_remote_fetch:
-        return None
-
-    try:
-        return await bot.fetch_user(discord_id)
-    except Exception:
-        return None
-
-
-async def _refresh_hub_player_avatars(hub_pool, hub_schema: str) -> dict[str, int]:
-    if not hasattr(bot, "db") or not bot.db:
-        return {
-            "players_processed": 0,
-            "avatars_upserted": 0,
-            "players_skipped": 0,
-            "remote_fetches": 0,
-            "deferred_remote_fetches": 0,
-        }
-
-    rows = await bot.db.pool.fetch(
-        """
-        SELECT
-            trim(steam_id::text) AS steam_id,
-            trim(discord_id::text) AS discord_id
-        FROM IOSCA_PLAYERS
-        WHERE steam_id IS NOT NULL
-          AND trim(steam_id::text) <> ''
-          AND discord_id IS NOT NULL
-          AND trim(discord_id::text) <> ''
-        """
-    )
-
-    discord_ids = [
-        str(row.get("discord_id") or "").strip()
-        for row in rows
-        if str(row.get("discord_id") or "").strip()
-    ]
-    existing_overrides = {}
-    if discord_ids:
-        async with hub_pool.acquire() as conn:
-            override_rows = await conn.fetch(
-                f"""
-                SELECT owner_key, avatar_url, updated_at
-                FROM "{hub_schema}".hub_profile_overrides
-                WHERE owner_type = 'discord_user'
-                  AND owner_key = ANY($1::text[])
-                """,
-                discord_ids,
-            )
-        existing_overrides = {
-            str(row.get("owner_key")): {
-                "avatar_url": row.get("avatar_url"),
-                "updated_at": row.get("updated_at"),
-            }
-            for row in override_rows
-        }
-
-    processed = 0
-    skipped = 0
-    deferred_remote_fetches = 0
-    remote_fetches = 0
-    upsert_rows = []
-    now_utc = datetime.now(timezone.utc)
-
-    for row in rows:
-        steam_id = str(row.get("steam_id") or "").strip()
-        discord_id_raw = str(row.get("discord_id") or "").strip()
-        if not steam_id or not discord_id_raw:
-            skipped += 1
-            continue
-
-        existing_override = existing_overrides.get(discord_id_raw)
-        existing_updated_at = existing_override.get("updated_at") if existing_override else None
-        existing_avatar_url = str(existing_override.get("avatar_url") or "").strip() if existing_override else ""
-        if existing_updated_at is not None:
-            if existing_updated_at.tzinfo is None:
-                existing_updated_at = existing_updated_at.replace(tzinfo=timezone.utc)
-            age_seconds = (now_utc - existing_updated_at).total_seconds()
-        else:
-            age_seconds = None
-        needs_refresh = (
-            not existing_avatar_url
-            or age_seconds is None
-            or age_seconds >= hub_avatar_refresh_after_seconds
-        )
-        if not needs_refresh:
-            skipped += 1
-            continue
-
-        try:
-            discord_id = int(discord_id_raw)
-        except ValueError:
-            skipped += 1
-            continue
-
-        processed += 1
-        user = _get_cached_avatar_user(discord_id)
-        if user is None:
-            if remote_fetches >= hub_avatar_sync_max_remote_fetches:
-                deferred_remote_fetches += 1
-                skipped += 1
-                continue
-            user = await _resolve_avatar_user(discord_id, allow_remote_fetch=True)
-            remote_fetches += 1
-            if hub_avatar_sync_remote_fetch_delay_seconds > 0:
-                await asyncio.sleep(hub_avatar_sync_remote_fetch_delay_seconds)
-
-        if user is None or not getattr(user, "display_avatar", None):
-            skipped += 1
-            continue
-
-        display_name = getattr(user, "display_name", None) or getattr(user, "name", None) or steam_id
-        avatar_url = str(user.display_avatar.url)
-        upsert_rows.append(("player", steam_id, display_name, avatar_url))
-        upsert_rows.append(("discord_user", discord_id_raw, display_name, avatar_url))
-
-    if upsert_rows:
-        async with hub_pool.acquire() as conn:
-            await conn.executemany(
-                f"""
-                INSERT INTO "{hub_schema}".hub_profile_overrides (owner_type, owner_key, display_name, avatar_url, updated_at)
-                VALUES ($1, $2, $3, $4, NOW())
-                ON CONFLICT (owner_type, owner_key) DO UPDATE SET
-                    display_name = EXCLUDED.display_name,
-                    avatar_url = EXCLUDED.avatar_url,
-                    updated_at = NOW()
-                """,
-                upsert_rows,
-            )
-
-    return {
-        "players_processed": processed,
-        "avatars_upserted": len(upsert_rows),
-        "players_skipped": skipped,
-        "remote_fetches": remote_fetches,
-        "deferred_remote_fetches": deferred_remote_fetches,
-    }
-
-
-async def _run_hub_sync_once(*, force_full: bool = False) -> dict[str, Any] | None:
-    global hub_sync_enabled, hub_sync_running, hub_avatar_sync_running
-    global hub_avatar_sync_last_completed_at, hub_force_full_sync_last_completed_at, hub_sync_last_completed_at
-    global hub_link_backfill_last_completed_at
-
-    if not hub_sync_enabled:
-        return None
-    if hub_sync_running:
-        return None
-    if not hasattr(bot, "db") or not bot.db:
-        return None
-
-    try:
-        create_hub_pool, sync_all, hub_schema = _load_hub_sync_components()
-    except Exception as e:
-        print(f"Error loading Hub sync components: {e}")
-        print("Hub incremental sync disabled until restart.")
-        hub_sync_enabled = False
-        return None
-
-    hub_sync_running = True
-    hub_pool = None
-    try:
-        if force_full or _should_run_hub_link_backfill():
-            try:
-                await bot.db.matches.backfill_match_team_links(threshold=0.8)
-                # Resolving a match's own home/away guild_id here is what
-                # makes backfill_player_match_guild_ids' matches newly
-                # eligible (it requires both sides already resolved) --
-                # run it right after so a player's own guild_id doesn't
-                # keep sitting NULL indefinitely just because nothing ever
-                # revisits it once the match-level link exists.
-                player_backfill_result = await bot.db.matches.backfill_player_match_guild_ids()
-                if player_backfill_result.get("players_updated", 0) > 0:
-                    print(
-                        "Player guild_id backfill: "
-                        f"{player_backfill_result['players_updated']} row(s) fixed across "
-                        f"{player_backfill_result['matches_scanned']} match(es)."
-                    )
-                # The player-level fix above only reaches public.* -- a row
-                # already migrated into core.match_player_entries before
-                # its guild_id was resolved needs this separate repair
-                # pass to pick up the fix (core sync only INSERTs new rows).
-                core_repair_result = await repair_core_match_player_team_links(bot.db.pool)
-                if core_repair_result.get("repaired", 0) > 0:
-                    print(f"Core match_player_entries repair: {core_repair_result['repaired']} row(s) fixed.")
-                hub_link_backfill_last_completed_at = datetime.now(timezone.utc)
-            except Exception as backfill_error:
-                print(f"Error backfilling match links before Hub sync: {backfill_error!r}")
-
-        hub_pool = await create_hub_pool()
-        results = await sync_all(bot.db.pool, hub_pool, force_full=force_full)
-        total_rows = sum(result.rows for result in results)
-        avatar_sync_result = None
-        if not hub_avatar_sync_running and _should_refresh_hub_avatars():
-            hub_avatar_sync_running = True
-            try:
-                avatar_sync_result = await _refresh_hub_player_avatars(hub_pool, hub_schema)
-                hub_avatar_sync_last_completed_at = datetime.now(timezone.utc)
-            finally:
-                hub_avatar_sync_running = False
-
-        if force_full:
-            hub_force_full_sync_last_completed_at = datetime.now(timezone.utc)
-        hub_sync_last_completed_at = datetime.now(timezone.utc)
-        await _record_task_outcome("Hub sync", success=True)
-
-        print(
-            "Hub sync complete: "
-            f"{len(results)} table syncs / {total_rows} rows mirrored."
-            f"{' [forced full sync]' if force_full else ''}"
-        )
-        if avatar_sync_result is not None:
-            print(
-                "Hub avatar sync complete: "
-                f"{avatar_sync_result.get('players_processed', 0)} players processed / "
-                f"{avatar_sync_result.get('avatars_upserted', 0)} override rows upserted / "
-                f"{avatar_sync_result.get('remote_fetches', 0)} remote fetches / "
-                f"{avatar_sync_result.get('deferred_remote_fetches', 0)} deferred."
-            )
-
-        return {
-            "results": results,
-            "total_rows": total_rows,
-            "avatar_sync_result": avatar_sync_result,
-            "force_full": force_full,
-        }
-    except Exception as e:
-        print(f"Error during Hub sync: {e!r}")
-        await _record_task_outcome("Hub sync", success=False, error=repr(e))
-        return None
-    finally:
-        if hub_pool is not None:
-            try:
-                await hub_pool.close()
-            except Exception as close_error:
-                print(f"Error closing Hub sync pool: {close_error!r}")
-        hub_sync_running = False
 
 
 def get_matchmaking_activity_snapshot(
@@ -921,68 +516,13 @@ async def backfill_match_links():
         if not hasattr(bot, "db") or not bot.db:
             return
         await bot.db.matches.backfill_match_team_links(threshold=0.8)
+        # shortcut: newest 50 only, so never-resolvable rows don't re-read all history every run;
+        # run /reevaluate_all_games for older ones.
+        await bot.db.matches.backfill_player_match_guild_ids(limit_matches=50)
         await _record_task_outcome("Match link backfill", success=True)
     except Exception as e:
         print(f"Error during match link backfill: {e!r}")
         await _record_task_outcome("Match link backfill", success=False, error=repr(e))
-
-
-@tasks.loop(seconds=hub_sync_scheduler_poll_seconds)
-async def sync_hub_incremental():
-    skip_reason = _get_heavy_task_skip_reason("sync_hub_incremental")
-    if skip_reason:
-        return
-
-    # IOSCA_HUB_SYNC_ENABLED=0 is meant to stop every Supabase read this
-    # function makes, not just the core->hub_production mirror at the
-    # bottom -- the public->core catch-up/backfill/repair calls below used
-    # to run unconditionally even with the flag off, which defeated the
-    # point of turning it off to save egress.
-    if not hub_sync_enabled:
-        return
-
-    now_utc = datetime.now(timezone.utc)
-    now_local = now_utc.astimezone(hub_sync_timezone)
-    active_window = _is_within_hub_sync_active_window(now_local)
-
-    # A team/match/tournament/player write just landed and asked for a sync
-    # ahead of schedule -- run on this tick regardless of interval or active
-    # window, instead of making that change wait for the next scheduled poll.
-    requested = has_pending_request()
-
-    if not requested and not active_window and not hub_sync_outside_active_window:
-        return
-
-    if not requested:
-        interval_seconds = _get_hub_sync_interval_seconds(now_local)
-        if hub_sync_last_completed_at is not None:
-            elapsed_seconds = (now_utc - hub_sync_last_completed_at).total_seconds()
-            if elapsed_seconds < interval_seconds:
-                return
-
-    if requested:
-        reason = pending_reason()
-        clear_pending_request()
-        if reason:
-            print(f"Hub sync requested early: {reason}")
-
-    if hasattr(bot, "db") and bot.db:
-        try:
-            catchup_result = await sync_public_matches_to_core(bot.db.pool)
-            if catchup_result["matches"] > 0:
-                print(
-                    "Core catch-up: "
-                    f"{catchup_result['matches']} match(es), "
-                    f"{catchup_result['player_entries']} player entries, "
-                    f"{catchup_result['events']} events."
-                )
-            await _record_task_outcome("Core catch-up", success=True)
-        except Exception as e:
-            print(f"Error during core catch-up: {e!r}")
-            await _record_task_outcome("Core catch-up", success=False, error=repr(e))
-
-    should_force_full = active_window and _should_force_full_hub_sync(now_utc)
-    await _run_hub_sync_once(force_full=should_force_full)
 
 
 async def _refresh_registered_team_metadata() -> dict[str, int]:
@@ -1030,138 +570,6 @@ async def _refresh_registered_team_metadata() -> dict[str, int]:
     }
 
 
-async def _refresh_hub_story_models() -> bool:
-    if not hasattr(bot, "db") or not bot.db:
-        return False
-    if hub_story_refresh_requires_active_window and not _is_within_hub_sync_active_window():
-        return False
-    try:
-        async with bot.db.pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("SET LOCAL statement_timeout = '300s'")
-                await asyncio.wait_for(
-                    conn.execute("SELECT hub.refresh_hub_v2_all()"),
-                    timeout=320,
-                )
-        return True
-    except asyncio.TimeoutError:
-        print("Error refreshing hub V2 read models: timed out after 320 seconds")
-        return False
-    except Exception as e:
-        print(f"Error refreshing hub V2 read models: {e!r}")
-        return False
-
-
-async def run_immediate_hub_refresh(
-    *,
-    reason: str = "manual",
-    force_full: bool = False,
-    refresh_story_models: bool = True,
-) -> dict[str, Any]:
-    if hub_immediate_refresh_requires_active_window and not _is_within_hub_sync_active_window():
-        print(f"Immediate Hub refresh skipped outside active window: reason={reason}.")
-        return {
-            "hub_sync_result": None,
-            "hub_refresh_ok": False,
-        }
-
-    hub_sync_result = await _run_hub_sync_once(force_full=force_full)
-    hub_refresh_ok = False
-    if refresh_story_models:
-        hub_refresh_ok = await _refresh_hub_story_models()
-
-    print(
-        "Immediate Hub refresh complete: "
-        f"reason={reason}, "
-        f"sync={'ok' if hub_sync_result else 'skipped'}, "
-        f"hub refresh={'ok' if hub_refresh_ok else 'skipped'}."
-    )
-    return {
-        "hub_sync_result": hub_sync_result,
-        "hub_refresh_ok": hub_refresh_ok,
-    }
-
-
-def _build_hub_auth_challenge_url(token: str) -> str:
-    base = (
-        os.getenv("IOSCA_HUB_API_PUBLIC_BASE_URL")
-        or os.getenv("IOSCA_HUB_API_PUBLIC_URL")
-        or "http://localhost:8000"
-    ).strip()
-    if base.endswith("/api"):
-        base = base[:-4]
-    return f"{base.rstrip('/')}/api/auth/challenge/{token}"
-
-
-async def _deliver_pending_hub_auth_dms() -> None:
-    skip_reason = _get_heavy_task_skip_reason("deliver_pending_hub_auth_dms")
-    if skip_reason:
-        return
-    if hub_immediate_refresh_requires_active_window and not _is_within_hub_sync_active_window():
-        return
-    if not hasattr(bot, "db") or not bot.db:
-        return
-
-    try:
-        _, _, hub_schema = _load_hub_sync_components()
-    except Exception:
-        return
-
-    rows = await bot.db.pool.fetch(
-        f"""
-        SELECT challenge_id, target_discord_id, challenge_token_plain, provider, display_name, expires_at
-        FROM "{hub_schema}".hub_auth_link_challenges
-        WHERE status = 'pending'
-          AND dm_sent_at IS NULL
-          AND challenge_token_plain IS NOT NULL
-          AND expires_at > NOW()
-        ORDER BY created_at ASC
-        LIMIT 10
-        """
-    )
-    if not rows:
-        return
-
-    for row in rows:
-        discord_id = str(row.get("target_discord_id") or "").strip()
-        token = str(row.get("challenge_token_plain") or "").strip()
-        if not discord_id or not token:
-            continue
-
-        try:
-            user = bot.get_user(int(discord_id)) or await bot.fetch_user(int(discord_id))
-            if user is None:
-                continue
-
-            approval_url = _build_hub_auth_challenge_url(token)
-            provider = str(row.get("provider") or "account").title()
-            display_name = str(row.get("display_name") or "identity").strip()
-            await user.send(
-                "IOSCA Hub account link request\n"
-                f"A browser session asked to link `{provider}` account `{display_name}` to your hub profile.\n"
-                f"If that was you, approve it here:\n{approval_url}"
-            )
-            await bot.db.pool.execute(
-                f"""
-                UPDATE "{hub_schema}".hub_auth_link_challenges
-                SET dm_sent_at = NOW(),
-                    challenge_token_plain = NULL
-                WHERE challenge_id = $1
-                """,
-                int(row["challenge_id"]),
-            )
-        except Exception as e:
-            print(f"Error delivering hub auth DM for challenge {row.get('challenge_id')}: {e!r}")
-
-
-@tasks.loop(seconds=hub_auth_dm_poll_seconds)
-async def deliver_hub_auth_dms():
-    try:
-        await _deliver_pending_hub_auth_dms()
-    except Exception as e:
-        print(f"Error polling hub auth DMs: {e!r}")
-
-
 @tasks.loop(time=ratings_refresh_time)
 async def refresh_all_player_ratings_daily():
     """Daily ratings refresh at the configured end-of-day maintenance time."""
@@ -1190,18 +598,11 @@ async def refresh_all_player_ratings_daily():
         perf_result = await recalc_cmd._rebuild_match_performance(bot.db)
         role_sync_result = await recalc_cmd._regenerate_player_ratings()
         await recalc_cmd._recalculate_team_averages()
-        hub_sync_result = None
-        hub_refresh_ok = False
-        if _is_within_hub_sync_active_window():
-            hub_sync_result = await _run_hub_sync_once(force_full=True)
-            hub_refresh_ok = await _refresh_hub_story_models()
         print(
             "Daily ratings refresh complete: "
             f"{perf_result.get('matches', 0)} matches / {perf_result.get('rows', 0)} rows, "
             f"{team_refresh_result.get('teams_updated', 0)} team metadata updates, "
             f"rating roles={role_sync_result.get('members_updated', 0) if isinstance(role_sync_result, dict) else 0} updated, "
-            f"hub sync={'ok' if hub_sync_result else 'skipped'}, "
-            f"hub refresh={'ok' if hub_refresh_ok else 'skipped'}."
         )
     except Exception as e:
         print(f"Error during daily ratings refresh: {e!r}")
@@ -1257,13 +658,6 @@ async def before_backfill_match_links():
     except Exception as e:
         print(f"Error initializing match link backfill task: {e}")
 
-@sync_hub_incremental.before_loop
-async def before_sync_hub_incremental():
-    try:
-        await bot.wait_until_ready()
-    except Exception as e:
-        print(f"Error initializing Hub incremental sync task: {e}")
-
 @refresh_all_player_ratings_daily.before_loop
 async def before_refresh_all_player_ratings_daily():
     try:
@@ -1271,14 +665,6 @@ async def before_refresh_all_player_ratings_daily():
     except Exception as e:
         print(f"Error initializing daily ratings refresh task: {e}")
 
-@deliver_hub_auth_dms.before_loop
-async def before_deliver_hub_auth_dms():
-    try:
-        await bot.wait_until_ready()
-    except Exception as e:
-        print(f"Error initializing hub auth DM delivery task: {e}")
-
-# Removed: before_check_and_announce_new_matches - task no longer needed
 
 def setup_tasks():
     """Starts all scheduled tasks."""
@@ -1313,18 +699,8 @@ def setup_tasks():
         print(f"Error starting match link backfill task: {e}")
 
     try:
-        sync_hub_incremental.start()
-    except Exception as e:
-        print(f"Error starting Hub sync task: {e}")
-
-    try:
         refresh_all_player_ratings_daily.start()
     except Exception as e:
         print(f"Error starting daily ratings refresh task: {e}")
-
-    try:
-        deliver_hub_auth_dms.start()
-    except Exception as e:
-        print(f"Error starting hub auth DM delivery task: {e}")
 
     print("Task initialization completed.")

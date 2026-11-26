@@ -634,6 +634,17 @@ class MapSelect(View):
                     # Send with mentions like challenge matches do
                     content_with_mentions = f"Match Starting! {mention_str}" if mention_str else "Match Starting!"
                     await interaction.channel.send(content=content_with_mentions, embed=embed)
+                except discord.Forbidden:
+                    # The RCON map change and match registration already happened above --
+                    # this only covers posting the confirmation here, so tell the requester
+                    # the match still started instead of leaving them with no feedback at all
+                    # (and the bot's logs with a bare traceback).
+                    await interaction.followup.send(
+                        f"✅ Match started on **{self.server_name}** (connect: `{self.server_addr}` / password "
+                        f"`{connect_password}`), but I don't have permission to post the match embed in this "
+                        "channel. Ask a server admin to check my View Channel / Send Messages permissions here.",
+                        ephemeral=True,
+                    )
                 except discord.HTTPException as e:
                     print(f"Error sending standard match start embed: {e}")
 

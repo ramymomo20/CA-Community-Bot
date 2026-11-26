@@ -16,7 +16,7 @@ from ios_bot.signup_manager import (
 )
 from ios_bot.semaphores import get_channel_semaphore
 
-from .utils import delete_after_delay, maybe_prompt_player_hub_link, try_defer_interaction
+from .utils import delete_after_delay, try_defer_interaction
 
 
 class PositionView(View):
@@ -154,15 +154,6 @@ class PositionView(View):
 
             await interaction.channel.send(embed=public_embed)
             await refresh_lineup(interaction.channel, force_new_message=True, author_override=interaction.user)
-            try:
-                registration_url = await maybe_prompt_player_hub_link(interaction.user, interaction.guild_id)
-                if registration_url:
-                    await interaction.followup.send(
-                        "I also DM'd you a hub login link so you can connect your Discord account to your Steam player record.",
-                        ephemeral=True,
-                    )
-            except Exception:
-                pass
             asyncio.create_task(delete_after_delay(interaction))
 
         return position_callback
@@ -303,14 +294,3 @@ async def sign_slash(
         )
         return
     await ctx.followup.send("✅ Sign completed.", ephemeral=True)
-
-    if not text_player and member is None and isinstance(player_obj, discord.Member) and player_obj.id == ctx.author.id:
-        try:
-            registration_url = await maybe_prompt_player_hub_link(player_obj, ctx.guild_id)
-            if registration_url:
-                await ctx.followup.send(
-                    "I also DM'd you a hub login link so you can connect your Discord account to your Steam player record.",
-                    ephemeral=True,
-                )
-        except Exception:
-            pass

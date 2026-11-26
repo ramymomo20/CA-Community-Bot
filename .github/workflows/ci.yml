@@ -3,10 +3,6 @@ name: CI
 # Lives at the actual repo root (CA-Community-Bot/.github/workflows/) --
 # a GitHub Actions workflow file only triggers from the exact repo-root
 # .github/workflows/ path.
-#
-# The Hub (ioscahub.github.io) is its own independent repo with its own
-# remote and its own CI/deploy workflows -- it is intentionally not built
-# or tested here.
 
 on:
   push:

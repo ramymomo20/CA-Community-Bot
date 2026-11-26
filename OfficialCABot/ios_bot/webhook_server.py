@@ -45,37 +45,6 @@ def _get_webhook_secret():
     return secret
 
 
-def _build_hub_match_url(match_id: int) -> str:
-    base = os.getenv(
-        "IOSCA_HUB_MATCH_PAGE_URL_BASE",
-        "https://ramymomo20.github.io/ioscahub.github.io/#/matches",
-    ).strip()
-    if not base:
-        base = "https://ramymomo20.github.io/ioscahub.github.io/#/matches"
-    return f"{base.rstrip('/')}/{quote(str(int(match_id)), safe='')}"
-
-
-def _build_hub_main_page_url() -> str:
-    base = os.getenv(
-        "IOSCA_HUB_MAIN_PAGE_URL",
-        "https://ramymomo20.github.io/ioscahub.github.io/#/",
-    ).strip()
-    if not base:
-        base = "https://ramymomo20.github.io/ioscahub.github.io/#/"
-    return base
-
-
-def _build_hub_match_display_url(match_id: int) -> str:
-    base = os.getenv("IOSCA_HUB_MATCH_SHORT_BASE", "https://iosca_hub/match/id=").strip()
-    if not base:
-        base = "https://iosca_hub/match/id="
-    return f"{base}{int(match_id)}"
-
-
-def _build_hub_match_markdown_link(match_id: int, label: str | None = None) -> str:
-    return f"[{label or _build_hub_match_display_url(match_id)}]({_build_hub_match_url(match_id)})"
-
-
 def _build_ansi_scoreline(home_team: str, home_score: int, away_score: int, away_team: str) -> str:
     reset = "\u001b[0m"
     green = "\u001b[2;32m"
@@ -298,13 +267,11 @@ async def announce_match(match_record):
             logger.error(f"Fixtures channel {FIXTURES_CHANNEL_ID} not found")
             return False
         
-        hub_match_link = _build_hub_match_markdown_link(match_id, label="IOSCA Hub")
         score_block = _build_ansi_scoreline(home_team or "Home Team", home_score, away_score, away_team or "Away Team")
         embed = discord.Embed(
             title="⚽ Match Concluded",
             description=(
-                f"**FULL TIME:**\n```ansi\n{score_block}\n```\n"
-                f"The match overview is now available to view on {hub_match_link}."
+                f"**FULL TIME:**\n```ansi\n{score_block}\n```"
             ),
             color=discord.Color.from_rgb(255, 255, 255)
         )

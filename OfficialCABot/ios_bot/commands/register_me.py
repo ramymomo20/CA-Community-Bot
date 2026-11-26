@@ -1,48 +1,39 @@
 from ios_bot.config import *
 
-from .utils import build_player_registration_url
+from ios_bot.db.players import _normalize_legacy_steam_id
 
 
 @bot.slash_command(
     name="player_register",
-    description="Start hub account linking for your player profile.",
+    description="Link your Steam ID to your Discord account.",
 )
-async def register_me(ctx: ApplicationContext):
+async def register_me(
+    ctx: ApplicationContext,
+    steam_id: Option(str, "STEAM_0:X:Y, [U:1:X] or your 17-digit SteamID64"),
+):
     await ctx.defer(ephemeral=True)
 
-    try:
-        status = await bot.db.players.get_registration_link_status(ctx.user.id)
-        if status.get("linked"):
-            await ctx.followup.send(
-                "Your Discord account already appears linked to a player record. If you need to add a new Steam account, sign into the hub and use Link Steam / Smurf from your account page.",
-                ephemeral=True,
-            )
-            return
-
-        token = await bot.db.players.create_registration_intent(
-            discord_id=ctx.user.id,
-            discord_name=ctx.user.display_name,
-            guild_id=ctx.guild_id,
-        )
-        registration_url = build_player_registration_url(token)
-    except Exception as e:
-        await ctx.followup.send(f"Failed to create registration link: {e}", ephemeral=True)
+    sid = _normalize_legacy_steam_id(steam_id)
+    if not sid:
+        await ctx.followup.send("❌ That doesn't look like a Steam ID.", ephemeral=True)
         return
 
-    dm_status = "I also sent this link to your DMs."
     try:
-        await ctx.user.send(
-            "Use this hub link to sign in with Discord and Steam, then finish linking your player profile:\n"
-            f"{registration_url}"
-        )
-    except Exception:
-        dm_status = "I could not DM you, so use the link below directly."
+        mine = await bot.db.players.get_player_by_discord_id(ctx.user.id)
+        owner = await bot.db.players.get_player_by_steam_id(sid)
+        # Changing an existing ID would orphan match history, so that stays admin-only.
+        if mine and mine.get("steam_id") and mine["steam_id"] != sid:
+            message = f"❌ You're already linked to `{mine['steam_id']}`. Ask an admin to use /link_alt_steam."
+        elif owner and owner["steam_id"] != sid:
+            message = "❌ That Steam ID is already linked to another player. Ask an admin."
+        elif await bot.db.players.register_player(ctx.user.id, ctx.user.display_name, sid):
+            message = f"✅ Linked `{sid}` to your Discord account."
+        else:
+            message = "❌ Couldn't link that Steam ID (it may belong to someone else). Ask an admin."
+    except Exception as e:
+        message = f"Registration failed: {e}"
 
-    await ctx.followup.send(
-        "Open this hub link to link your Discord and Steam accounts to your player record.\n"
-        f"{registration_url}\n\n{dm_status}",
-        ephemeral=True,
-    )
+    await ctx.followup.send(message, ephemeral=True)
 
 
 @bot.slash_command(

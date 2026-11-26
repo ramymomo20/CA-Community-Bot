@@ -106,7 +106,17 @@ class EditTeamChannelsView(View):
                 public_msg += f"\n**6v6 Channels**: {', '.join([f'<#{ch_id}>' for ch_id in final_sixes_ids])}"
             if final_fives_ids:
                 public_msg += f"\n**5v5 Channels**: {', '.join([f'<#{ch_id}>' for ch_id in final_fives_ids])}"
-            await interaction.channel.send(public_msg)
+            try:
+                await interaction.channel.send(public_msg)
+            except discord.Forbidden:
+                # The DB write above already succeeded and the requester was already
+                # told so via the ephemeral followup -- this only covers the public
+                # announcement, so don't let a missing-permissions channel crash the command.
+                await interaction.followup.send(
+                    "⚠️ I don't have permission to post the public confirmation in this channel, "
+                    "but the channel update was saved.",
+                    ephemeral=True,
+                )
 
         else:
             await interaction.followup.send("❌ Failed to update team channels. Please check console for errors or try again.", ephemeral=True)

@@ -37,32 +37,6 @@ CARD_HEIGHT = 675
 CARD_BG = (40, 41, 45)
 CARD_TEXT = (245, 245, 245)
 CARD_MUTED_TEXT = (210, 210, 210)
-HUB_MATCH_PAGE_URL_BASE = os.getenv(
-    "IOSCA_HUB_MATCH_PAGE_URL_BASE",
-    "https://ramymomo20.github.io/ioscahub.github.io/#/matches",
-).strip()
-HUB_MAIN_PAGE_URL = os.getenv(
-    "IOSCA_HUB_MAIN_PAGE_URL",
-    "https://ramymomo20.github.io/ioscahub.github.io/#/",
-).strip()
-HUB_MATCH_SHORT_BASE = os.getenv(
-    "IOSCA_HUB_MATCH_SHORT_BASE",
-    "https://iosca_hub/match/id=",
-).strip()
-HUB_API_PUBLIC_URL = os.getenv("IOSCA_HUB_API_PUBLIC_URL", "https://iosca-api.sparked.network/api").strip()
-HUB_ANNOUNCE_ALLOW_PIL_FALLBACK = os.getenv("IOSCA_ANNOUNCE_ALLOW_PIL_FALLBACK", "1").lower() in ("1", "true", "yes", "on")
-HUB_MATCH_CAPTURE_TIMEOUT_MS = int(os.getenv("IOSCA_HUB_MATCH_CAPTURE_TIMEOUT_MS", "45000"))
-HUB_MATCH_RENDER_WAIT_MS = int(os.getenv("IOSCA_HUB_MATCH_RENDER_WAIT_MS", "15000"))
-_HUB_CAPTURE_DISABLED_REASON: str | None = None
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-HUB_ICONS_DIR = os.path.join(
-    PROJECT_ROOT,
-    "iosca_hub_github",
-    "ioscahub.github.io",
-    "frontend",
-    "assets",
-    "icons",
-)
 EVENT_ICON_FILES = {
     "goal": "soccer-ball-icon.png",
     "own_goal": "soccer-ball-icon.png",
@@ -1225,7 +1199,7 @@ def _get_event_icon(kind: str, size: int = 16) -> Image.Image | None:
         EVENT_ICON_CACHE[key] = None
         return None
 
-    path = os.path.join(HUB_ICONS_DIR, filename)
+    path = os.path.join(os.path.dirname(__file__), "..", "assets", "icons", filename)
     try:
         icon = Image.open(path).convert("RGBA")
         icon = ImageOps.contain(icon, (size, size), Image.Resampling.LANCZOS)
@@ -1745,12 +1719,6 @@ async def build_match_detail_embed(
     if best_gk_name:
         embed.add_field(name="🧤 Best Goalkeeper", value=best_gk_name, inline=False)
 
-    embed.add_field(
-        name="IOSCA Hub",
-        value=f"[Visit the IOSCA Hub to view this match.]({_build_hub_match_url(selected_match_id)})",
-        inline=False,
-    )
-
     if branding_mode == "bot" and bot.user:
         bot_icon = bot.user.display_avatar.url if bot.user.display_avatar else None
         embed.set_author(name=bot.user.name, icon_url=bot_icon)
@@ -1946,39 +1914,6 @@ async def _list_played_fixture_matches(limit: int = 300) -> list[dict]:
     )
     return [dict(r) for r in rows]
 
-
-def _build_hub_match_url(match_stats_id: int) -> str:
-    base = (HUB_MATCH_PAGE_URL_BASE or "https://ramymomo20.github.io/ioscahub.github.io/#/matches").rstrip("/")
-    return f"{base}/{quote(str(int(match_stats_id)), safe='')}"
-
-
-def _build_hub_main_page_url() -> str:
-    base = HUB_MAIN_PAGE_URL or "https://ramymomo20.github.io/ioscahub.github.io/#/"
-    return base.strip() or "https://ramymomo20.github.io/ioscahub.github.io/#/"
-
-
-def _build_hub_match_display_url(match_stats_id: int) -> str:
-    base = (HUB_MATCH_SHORT_BASE or "https://iosca_hub/match/id=").strip()
-    if not base:
-        base = "https://iosca_hub/match/id="
-    return f"{base}{int(match_stats_id)}"
-
-
-def _build_hub_match_markdown_link(match_stats_id: int, label: str | None = None) -> str:
-    display_url = label or _build_hub_match_display_url(match_stats_id)
-    target_url = _build_hub_match_url(match_stats_id)
-    return f"[{display_url}]({target_url})"
-
-
-async def _capture_hub_match_card(match_stats_id: int) -> BytesIO | None:
-    global _HUB_CAPTURE_DISABLED_REASON
-
-    if _HUB_CAPTURE_DISABLED_REASON is None:
-        _HUB_CAPTURE_DISABLED_REASON = "pil_only_renderer"
-        logger.info("announce_match: external hub screenshot capture disabled; using PIL renderer")
-    return None
-
-
 async def _post_match_announcement(match_stats_id: int, requester: discord.abc.User, target_channel: discord.abc.Messageable) -> tuple[bool, str]:
     try:
         match_row = await bot.db.matches.get_match(int(match_stats_id))
@@ -2051,14 +1986,11 @@ async def _post_match_announcement(match_stats_id: int, requester: discord.abc.U
         _resolve_team_icon_url(away_team_name, match_payload.get("away_guild_id")),
     )
 
-    hub_main_url = _build_hub_main_page_url()
-    hub_match_link = _build_hub_match_markdown_link(int(match_stats_id), label="IOSCA Hub")
     score_block = _build_ansi_scoreline(home_team_name, home_score, away_score, away_team_name)
     announce_embed = discord.Embed(
         title="⚽ Match Concluded",
         description=(
-            f"**FULL TIME:**\n```ansi\n{score_block}\n```\n"
-            f"The match overview is now available to view on {hub_match_link}."
+            f"**FULL TIME:**\n```ansi\n{score_block}\n```"
         ),
         color=discord.Color.from_rgb(255, 255, 255),
     )

@@ -3,7 +3,7 @@ from ios_bot.config import *
 
 @bot.slash_command(
     name="exclude_match_from_stats",
-    description="[ADMIN] Exclude or restore an entire match from counted hub/rating stats."
+    description="[ADMIN] Exclude or restore an entire match from counted rating stats."
 )
 @commands.has_permissions(administrator=True)
 async def exclude_match_from_stats(

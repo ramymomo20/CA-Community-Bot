@@ -51,10 +51,9 @@ async def ensure_stats_moderation_schema(conn: Any) -> None:
         ON public.player_match_stat_exclusions (match_stats_id)
         """
     )
-    await conn.execute("CREATE SCHEMA IF NOT EXISTS hub")
     await conn.execute(
         """
-        CREATE OR REPLACE VIEW public.counted_match_stats AS
+        CREATE OR REPLACE VIEW public.counted_match_stats WITH (security_invoker = on) AS
         SELECT ms.*
         FROM public.match_stats ms
         LEFT JOIN public.match_stats_exclusions mse
@@ -64,7 +63,7 @@ async def ensure_stats_moderation_schema(conn: Any) -> None:
     )
     await conn.execute(
         f"""
-        CREATE OR REPLACE VIEW public.counted_player_match_data AS
+        CREATE OR REPLACE VIEW public.counted_player_match_data WITH (security_invoker = on) AS
         SELECT pmd.*
         FROM public.player_match_data pmd
         LEFT JOIN public.match_stats ms
@@ -76,19 +75,5 @@ async def ensure_stats_moderation_schema(conn: Any) -> None:
          AND lower(btrim(pmse.steam_id)) = lower(btrim(pmd.steam_id))
         WHERE NOT COALESCE(mse.exclude_from_stats, FALSE)
           AND NOT COALESCE(pmse.exclude_from_stats, FALSE)
-        """
-    )
-    await conn.execute(
-        """
-        CREATE OR REPLACE VIEW hub.match_stats AS
-        SELECT *
-        FROM public.counted_match_stats
-        """
-    )
-    await conn.execute(
-        """
-        CREATE OR REPLACE VIEW hub.player_match_data AS
-        SELECT *
-        FROM public.counted_player_match_data
         """
     )

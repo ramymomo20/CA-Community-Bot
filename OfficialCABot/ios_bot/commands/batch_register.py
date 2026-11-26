@@ -6,7 +6,10 @@ Allows administrators to register multiple players from a CSV file.
 from ios_bot.config import *
 import io
 import csv
+import logging
 import re
+
+logger = logging.getLogger(__name__)
 
 
 ID64_BASE = 76561197960265728

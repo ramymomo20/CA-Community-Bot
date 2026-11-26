@@ -11,13 +11,6 @@ import sys
 from pathlib import Path
 
 
-def _ensure_hub_mysql_backend_path():
-    """Legacy no-op now that the Hub is back on Postgres-only reads."""
-    return
-
-
-_ensure_hub_mysql_backend_path()
-
 async def load_guild_config_from_db():
     """Load guild configuration from database and update config variables."""
     global MAIN_GUILD_ID, FIXTURES_CHANNEL_ID, RESULTS_CHANNEL_ID, ADMIN_ROLE_ID, TEAM_LEADER_ID, CONFIRMED_SCHEDULE_CHANNEL_ID, CAPTAINS_CHANNEL_ID

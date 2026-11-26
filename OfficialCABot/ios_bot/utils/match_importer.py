@@ -373,17 +373,6 @@ class MatchImporter:
             except Exception as sync_err:
                 logger.warning(f"Tournament match sync skipped after import: {sync_err}")
 
-            # Push freshly imported matches into the Hub immediately so Discord
-            # announcements and hub pages stay in sync with tournament results.
-            try:
-                from ios_bot import tasks as tasks_module
-                await tasks_module.run_immediate_hub_refresh(
-                    reason=f"match_import:{match_id}",
-                    refresh_story_models=False,
-                )
-            except Exception as hub_refresh_err:
-                logger.warning(f"Immediate Hub refresh skipped after import {match_id}: {hub_refresh_err}")
-
             if announce_completion:
                 try:
                     await self._announce_imported_match_completion(match_id, game_server_id=game_server_id)
@@ -788,7 +777,7 @@ class MatchImporter:
             row["possession"] = round((raw_pos / total_raw_possession) * 100.0, 2) if total_raw_possession > 0 else 0.0
 
         for row in player_rows:
-            # Persist per-match performance for faster views/hub lookups.
+            # Persist per-match performance for faster views.
             row_rating = rate_player(row)
             row["match_rating"] = round(float(row_rating), 2) if isinstance(row_rating, (int, float)) else None
             row["is_match_mvp"] = False

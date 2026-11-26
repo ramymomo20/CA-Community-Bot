@@ -2705,12 +2705,37 @@ class CaptainScheduleDecisionView(View):
 
         await _send_to_confirmed_channel(embed)
         captains_channel = await _get_captains_channel()
+        posting_failed = False
         if captains_channel:
-            await captains_channel.send(embed=embed)
-        if isinstance(interaction.channel, discord.Thread):
-            await interaction.channel.send(embed=embed)
             try:
-                await interaction.channel.edit(archived=True, locked=True)
+                await captains_channel.send(embed=embed)
+            except discord.Forbidden:
+                posting_failed = True
+        if isinstance(interaction.channel, discord.Thread):
+            try:
+                await interaction.channel.send(embed=embed)
+            except discord.Forbidden:
+                posting_failed = True
+            else:
+                try:
+                    await interaction.channel.edit(archived=True, locked=True)
+                except Exception:
+                    pass
+        if posting_failed:
+            # set_schedule_status already committed above -- this only covers
+            # posting the confirmation, so tell the confirming captain instead of
+            # leaving them with no feedback that a post failed.
+            try:
+                await interaction.followup.send(
+                    _t(
+                        locale,
+                        "⚠️ Schedule confirmed, but I don't have permission to post the confirmation in "
+                        "one of the configured channels. Ask a server admin to check my permissions.",
+                        "⚠️ Propuesta confirmada, pero no tengo permiso para publicar la confirmacion en "
+                        "uno de los canales configurados. Pide a un administrador que revise mis permisos.",
+                    ),
+                    ephemeral=True,
+                )
             except Exception:
                 pass
 

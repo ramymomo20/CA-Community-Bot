@@ -22,17 +22,6 @@ def _parse_vice_captain_ids(raw) -> list:
             continue
     return result
 
-
-HUB_TEAM_PAGE_URL_BASE = os.getenv(
-    "IOSCA_HUB_TEAM_PAGE_URL_BASE",
-    "https://ramymomo20.github.io/ioscahub.github.io/#/teams",
-).strip()
-
-
-def _build_hub_team_url(team_id: int) -> str:
-    base = (HUB_TEAM_PAGE_URL_BASE or "https://ramymomo20.github.io/ioscahub.github.io/#/teams").rstrip("/")
-    return f"{base}/{quote(str(int(team_id)), safe='')}"
-
 class TeamSelectView(View):
     def __init__(self, author_id: int, teams_data: list):
         super().__init__(timeout=180)
@@ -279,11 +268,6 @@ class TeamInfoView(View):
         # Use simple display format without character limit concerns
         player_text = "\n".join(player_mentions) if player_mentions else "No players listed."
         embed.add_field(name=f"Registered Players ({len(player_mentions)})", value=player_text, inline=False)
-        embed.add_field(
-            name="IOSCA Hub",
-            value=f"[Visit the IOSCA Hub to view this team.]({_build_hub_team_url(team['guild_id'])})",
-            inline=False,
-        )
         
         embed.set_footer(text=f"Use the buttons below to view statistics and match history", icon_url=interaction.user.display_avatar.url if interaction.user.display_avatar else None)
         embed.timestamp = datetime.now(timezone.utc)
@@ -388,11 +372,6 @@ class TeamInfoView(View):
                 )
             
             # Recent matches removed from stats view (use the Matches button instead)
-            embed.add_field(
-                name="IOSCA Hub",
-                value=f"[Visit the IOSCA Hub to view this team.]({_build_hub_team_url(self.team['guild_id'])})",
-                inline=False,
-            )
             
             # Create back button view
             view = TeamStatsView(self.team)
@@ -505,11 +484,6 @@ class TeamMatchesPaginationView(View):
             lines.append(f"vs {opponent} ({scoreline}) ({date_str})")
 
         embed.description = "\n".join(lines)
-        embed.add_field(
-            name="IOSCA Hub",
-            value=f"[Visit the IOSCA Hub to view this team.]({_build_hub_team_url(self.team['guild_id'])})",
-            inline=False,
-        )
         embed.set_footer(text=f"Showing {len(page_matches)} of {len(self.matches)} matches")
         return embed
 

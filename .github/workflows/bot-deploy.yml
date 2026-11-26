@@ -1,0 +1,44 @@
+name: Bot Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'OfficialCABot/ios_bot/**'
+      - 'OfficialCABot/migrations/**'
+      - 'OfficialCABot/main.py'
+      - 'OfficialCABot/requirements.txt'
+      - 'OfficialCABot/scripts/deploy_bot_sftp.py'
+      - '.github/workflows/bot-deploy.yml'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: OfficialCABot
+    env:
+      SPARKED_SERVER_HOST: ${{ secrets.SPARKED_SERVER_HOST }}
+      SPARKED_SERVER_PORT: ${{ secrets.SPARKED_SERVER_PORT }}
+      SPARKED_SERVER_USERNAME: ${{ secrets.SPARKED_SERVER_USERNAME }}
+      SPARKED_SERVER_PASSWORD: ${{ secrets.SPARKED_SERVER_PASSWORD }}
+      SPARKED_SERVER_REMOTE_PATH: ${{ secrets.SPARKED_SERVER_REMOTE_PATH }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: pip install paramiko
+      - name: Syntax-check deploy targets
+        run: |
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+          for path in [Path("main.py"), Path("ios_bot/tasks.py")]:
+              ast.parse(path.read_text(encoding="utf-8-sig"))
+              print(f"checked {path}")
+          PY
+      - name: Upload bot runtime files
+        run: python scripts/deploy_bot_sftp.py

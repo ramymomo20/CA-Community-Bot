@@ -5,18 +5,6 @@ from datetime import datetime, timezone
 import json
 from urllib.parse import quote
 
-
-HUB_PLAYER_PAGE_URL_BASE = os.getenv(
-    "IOSCA_HUB_PLAYER_PAGE_URL_BASE",
-    "https://ramymomo20.github.io/ioscahub.github.io/#/players",
-).strip()
-
-
-def _build_hub_player_url(steam_id: str) -> str:
-    base = (HUB_PLAYER_PAGE_URL_BASE or "https://ramymomo20.github.io/ioscahub.github.io/#/players").rstrip("/")
-    return f"{base}/{quote(str(steam_id).strip(), safe='')}"
-
-
 def _format_distance_km(value: object) -> str:
     try:
         meters = float(value or 0)
@@ -60,13 +48,6 @@ class PlayerStatsView(discord.ui.View):
         if self.total_appearances > 0:  # Only show weekly if player has stats
             self.pages.append("weekly")
 
-    def _add_hub_field(self, embed: discord.Embed):
-        embed.add_field(
-            name="IOSCA Hub",
-            value=f"[Visit the IOSCA Hub to view this player.]({_build_hub_player_url(self.steam_id)})",
-            inline=False,
-        )
-    
     async def create_club_stats_embed(self):
         """Create the detailed club team stats embed (Page 2)"""
         is_captain = self.club_team_info and self.club_team_info.get('captain_id') == self.user.id
@@ -172,7 +153,6 @@ class PlayerStatsView(discord.ui.View):
             embed.add_field(name="🧠 **Derived Impact**", value=format_derived_metrics(self.club_team_stats), inline=True)
         else:
             embed.add_field(name="**Stats**", value="No competitive stats found for this team.", inline=False)
-        self._add_hub_field(embed)
             
         embed.set_footer(text="Page 2/3 - Club Team Stats • Use buttons to navigate")
         return embed
@@ -266,7 +246,6 @@ class PlayerStatsView(discord.ui.View):
             embed.add_field(name="🧠 **Derived Impact**", value=format_derived_metrics(self.all_time_stats), inline=True)
         else:
             embed.add_field(name="**Stats**", value="No competitive stats found.", inline=False)
-        self._add_hub_field(embed)
             
         embed.set_footer(text="Page 1/3 - All-Time Stats • Use buttons to navigate")
         return embed
@@ -365,7 +344,6 @@ class PlayerStatsView(discord.ui.View):
                     f"**Save Rate:** `{save_rate}`"
                 ]
                 embed.add_field(name="🥅 **Goalkeeper**", value="\n".join(goalkeeper_stats), inline=True)
-        self._add_hub_field(embed)
         embed.set_footer(text="Mix Team Stats • SteamID: {self.steam_id}")
         embed.timestamp = datetime.now(timezone.utc)
         
@@ -461,7 +439,6 @@ class PlayerStatsView(discord.ui.View):
                     f"**Save Rate:** `{save_rate}`"
                 ]
                 embed.add_field(name="🥅 **Goalkeeper**", value="\n".join(goalkeeper_stats), inline=True)
-        self._add_hub_field(embed)
         embed.set_footer(text="National Team Stats • SteamID: {self.steam_id}")
         embed.timestamp = datetime.now(timezone.utc)
         
@@ -480,7 +457,6 @@ class PlayerStatsView(discord.ui.View):
         embed.set_author(name=f"{self.user.display_name}", icon_url=self.user.display_avatar.url)
         embed.add_field(name="**Status**", value="Coming Soon", inline=False)
         embed.add_field(name="**Description**", value="Week by week performance analysis will be available here.", inline=False)
-        self._add_hub_field(embed)
         embed.set_footer(text="Page 3/3 - Weekly Breakdown • Use buttons to navigate")
         return embed
 

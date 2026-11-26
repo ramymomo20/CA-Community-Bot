@@ -12,7 +12,6 @@ from .connection import DatabasePool
 from .stats_moderation import ensure_stats_moderation_schema
 from .utils import find_best_match
 from .cache import QueryCache
-from ..hub_sync_signal import request_hub_sync_soon
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +45,6 @@ class MatchOperations:
         """Call after any write that changes match results/lineups -- wipes
         every cached team-match-history/statistics entry."""
         self._cache.invalidate_prefix("matches:")
-        request_hub_sync_soon("match changed")
 
     async def ensure_stats_moderation_schema(self) -> None:
         async with self.pool.acquire() as conn:
@@ -1162,7 +1160,7 @@ class MatchOperations:
         reason: Optional[str] = None,
         updated_by_discord_id: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Toggle whether an entire match should count toward hub/rating stats."""
+        """Toggle whether an entire match should count toward rating stats."""
         try:
             async with self.pool.acquire() as conn:
                 await ensure_stats_moderation_schema(conn)
